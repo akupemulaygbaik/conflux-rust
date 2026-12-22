@@ -78,14 +78,13 @@ edition = "2021"
 consensus-types = { path = "../../crates/pos/consensus/consensus-types" }
 diem-crypto = { path = "../../crates/pos/crypto/crypto" }
 diem-types = { path = "../../crates/pos/types/types" }
-serde_json = "1.0"
 bcs = "0.1"
 CARGO_EOF
 
 cat > "$ROOT_DIR/tools/dispute_payload_gen/src/main.rs" <<'RUST_EOF'
 //! Generate forged NIL block dispute payload for PoC
 use consensus_types::{block::Block, quorum_cert::QuorumCert, vote_data::VoteData};
-use diem_crypto::hash::{CryptoHash, HashValue};
+use diem_crypto::{hash::{CryptoHash, HashValue}, ValidCryptoMaterialStringExt};
 use diem_types::{
     block_info::BlockInfo,
     ledger_info::{LedgerInfo, LedgerInfoWithSignatures},
@@ -97,9 +96,7 @@ use std::collections::BTreeMap;
 
 fn round0_qc(epoch: u64, tag: u8) -> QuorumCert {
     let bi = BlockInfo::new(
-        epoch, 0,
-        HashValue::new([tag; 32]),
-        HashValue::zero(),
+        epoch, 0, HashValue::new([tag; 32]), HashValue::zero(),
         0, 0, None, None,
     );
     let vd = VoteData::new(bi.clone(), bi.clone());
@@ -114,16 +111,14 @@ fn main() {
         std::process::exit(1);
     }
     
+    // Strip 0x prefix just in case the JSON includes it
     let bls_hex = args[1].trim_start_matches("0x");
     let vrf_hex = args[2].trim_start_matches("0x");
-    let epoch: u64 = args[3].parse().expect("epoch must be u64");
-    let round: u64 = args[4].parse().expect("round must be u64");
+    let epoch: u64 = args[3].parse().expect("invalid epoch");
+    let round: u64 = args[4].parse().expect("invalid round");
     
-    let bls_bytes: Vec<u8> = hex::decode(bls_hex).expect("invalid bls hex");
-    let vrf_bytes: Vec<u8> = hex::decode(vrf_hex).expect("invalid vrf hex");
-    
-    let bls_pk = ConsensusPublicKey::try_from(bls_bytes.as_slice()).expect("invalid bls key");
-    let vrf_pk = ConsensusVRFPublicKey::try_from(vrf_bytes.as_slice()).expect("invalid vrf key");
+    let bls_pk = ConsensusPublicKey::from_encoded_string(bls_hex).expect("invalid bls key format");
+    let vrf_pk = ConsensusVRFPublicKey::from_encoded_string(vrf_hex).expect("invalid vrf key format");
     
     let node_id = NodeID::new(bls_pk.clone(), vrf_pk.clone());
     let addr = node_id.addr;
@@ -142,9 +137,12 @@ fn main() {
         )),
     });
     
-    // Output as hex-encoded BCS
+    // Output as raw hex string (no 0x prefix)
     let payload_bytes = bcs::to_bytes(&payload).expect("bcs encode payload");
-    println!("{}", hex::encode(payload_bytes));
+    for b in &payload_bytes {
+        print!("{:02x}", b);
+    }
+    println!();
 }
 RUST_EOF
 
