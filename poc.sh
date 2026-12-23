@@ -1,26 +1,27 @@
 #!/usr/bin/env bash
 # ============================================================================
 # poc.sh — Conflux PoS Forged-Dispute Stake Forfeiture (Finding 1)
-# 4-node localnet confirmation. Harness RACE9.
+# 4-node localnet confirmation. Harness RACE10.
 #
-# EVIDENCE FROM RACE8 (why RACE9 exists):
-#   Dispute COMMITTED at attempt 28, force_propose OK=1232 ERR=0, victim -> 0.
-#   BUT node1 and node2 ALSO went to 0. Our helper only ever built payloads
-#   with address=node0, and available_votes()==0 requires forfeit() which is
-#   only reachable via Dispute execution. Therefore those forfeits came from
-#   protocol-generated disputes: the retry sweep forced the SAME author to
-#   sign DIFFERENT blocks (fresh timestamp per call) at the SAME round, which
-#   is REAL equivocation. The protocol correctly punished them.
-#   This also explains the RACE3 committee confound (4->1, 300->66).
+# EVIDENCE FROM RACE9:
+#   dispute COMMITTED at attempt 81, 57 deduped proposals from node3 only.
+#   node3 (the only force-proposed node) was NOT slashed  -> proposal dedup works.
+#   node1 (NEVER force-proposed) WAS slashed              -> the contamination is
+#   NOT proposal equivocation. The only hook that touched node1 was
+#   test_posForceVoteProposal, and RACE9 forced EVERY node to vote for the
+#   highest-round chosen proposal of SOME OTHER node. That conflicts with the
+#   node's own honest vote at the same round = REAL vote equivocation.
 #
-# RACE9:
-#   * ONE submitter (node3), victim = node0. node1/node2 are never touched by
-#     the hook, so they must stay intact -> precise attribution.
-#   * permanent dedup per round: the submitter proposes at most once per round
-#   * wide, progressively widening round window (compensates for dedup)
-#   * force-vote deduped per (node, round) to avoid vote equivocation
-#   * pos_status read via the client wrapper only (node-level name differs)
-#   * voting is NEVER stopped (stop_voting freezes safety-rules/pacemaker)
+# RACE10:
+#   * force-vote ONLY each node's OWN chosen proposal (identical to its honest
+#     vote -> cannot equivocate), deduped per (node, hash), and never a second
+#     hash at a round already voted
+#   * everything else from RACE9 kept: single submitter, one proposal per round
+#     forever, wide progressively widening window, voting never stopped
+#   * attribution: victim + BOTH uninvolved validators must be unchanged
+#
+# Env:
+#   POC_NO_FORCE_VOTE=1  -> disable force-vote entirely (pure honest consensus)
 # ============================================================================
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,7 +30,7 @@ OUT="$ROOT_DIR/poc-output"; mkdir -p "$OUT"
 
 echo "=================================================================="
 echo " Conflux PoS — FORGED-DISPUTE STAKE FORFEITURE (Finding 1)"
-echo " harness RACE9 (single submitter, deduped, clean attribution)"
+echo " harness RACE10 (own-chosen force-vote, clean attribution)"
 echo "=================================================================="
 
 echo "[1/6] Toolchain..."
@@ -118,7 +119,7 @@ fn main() {
 RUST_EOF
 ( cd "$ROOT_DIR/tools/dispute_payload_gen" && cargo build --release 2>&1 | tail -3 )
 
-echo "[5/6] Python test (RACE9)..."
+echo "[5/6] Python test (RACE10)..."
 cat > "$ROOT_DIR/integration_tests/tests/test_dispute_forfeit_poc.py" <<'PY'
 """
 LOCALNET CONFIRMATION — Finding 1: forged-dispute stake forfeiture.
@@ -129,22 +130,22 @@ SCOPE
   proves the same payload lands and commits in a real 4-node network. Delivery
   uses test_posForcePropose: it substitutes the SUBMISSION CHANNEL only.
 
-WHY ONE SUBMITTER AND PERMANENT DEDUP (evidence: RACE8)
-  RACE8 forfeited node1 and node2 as collateral. Our helper only ever built
-  payloads addressing node0, and available_votes()==0 is reachable only through
-  forfeit() <- Dispute execution. So those forfeits came from protocol-generated
-  disputes: force_propose stamps a fresh timestamp per call, so retrying the
-  same (author, round) makes that author sign two different blocks at one round
-  = REAL equivocation, which the protocol correctly punishes.
-  RACE9 therefore uses ONE submitter and at most ONE proposal per round, so the
-  two uninvolved validators are never touched by the hook and must stay intact.
+WHY OWN-CHOSEN FORCE-VOTE (evidence: RACE9)
+  RACE9 forced every node to vote for the highest-round chosen proposal of
+  SOME OTHER node. node1 — which was never force-proposed — was still slashed.
+  A forced vote for a foreign block conflicts with that node's own honest vote
+  at the same round: two different votes, same author, same round = REAL
+  equivocation, which the protocol correctly punishes.
+  Here each node is only ever asked to vote for ITS OWN chosen proposal, which
+  is byte-identical to the vote it would cast honestly, so no conflict exists.
 """
 import os, json, subprocess, time, datetime, pytest
 from integration_tests.test_framework.framework_templates import DefaultPoSFramework
 from integration_tests.test_framework.util import wait_until, connect_sample_nodes, sync_blocks
 from integration_tests.test_framework.mininode import start_p2p_connection
 
-HARNESS = "RACE9 (single submitter, deduped, clean attribution)"
+NO_FV = os.environ.get("POC_NO_FORCE_VOTE", "0") == "1"
+HARNESS = "RACE10 (own-chosen force-vote)" + (" [force-vote DISABLED]" if NO_FV else "")
 
 
 class PoC(DefaultPoSFramework):
@@ -178,7 +179,7 @@ def gen(bls, vrf, epoch, rnd):
 def test_dispute_forfeit_poc(network):
     client, nodes = network.client, network.nodes
     node0 = nodes[0]
-    submitter = nodes[3]                 # NOT the victim; only node ever forced
+    submitter = nodes[3]                 # NOT the victim; only node ever forced to propose
 
     def banner(s):
         print("\n" + "=" * 78 + f"\n{s}\n" + "=" * 78, flush=True)
@@ -186,8 +187,9 @@ def test_dispute_forfeit_poc(network):
     banner(f"FINDING 1 — 4-node localnet confirmation\nharness: {HARNESS}")
     print("SCOPE: gates proven in-process (with CIP-173 control); this run proves")
     print("       live landing/commit. Delivery = test hook (channel only).")
-    print(f"       submitter = node{submitter.index}; victim = node0;", flush=True)
-    print("       node1/node2 are never touched by the hook.", flush=True)
+    print(f"       submitter = node{submitter.index}; victim = node0;")
+    print("       node1/node2 are never asked to propose.", flush=True)
+    print("       force-vote: each node votes ONLY for its OWN chosen proposal.", flush=True)
 
     client.generate_empty_blocks(60)
     wait_until(lambda: int(client.pos_status()["epoch"], 0) >= 2, timeout=180)
@@ -205,12 +207,14 @@ def test_dispute_forfeit_poc(network):
     def avail(a): return int(acct(a)["availableVotes"], 0)
     def snapshot(): return {v["addr"]: acct(v["addr"]) for v in victims}
 
+    def role(i):
+        return "victim" if i == 0 else ("submitter" if i == submitter.index else "uninvolved")
+
     def show(tag, snap):
         print(f"\n{tag}")
         for v in victims:
             s = snap[v["addr"]]
-            role = "victim" if v["i"] == 0 else ("submitter" if v["i"] == submitter.index else "uninvolved")
-            print(f"    node{v['i']} {v['addr'][:18]}.. [{role:<10}] "
+            print(f"    node{v['i']} {v['addr'][:18]}.. [{role(v['i']):<10}] "
                   f"available={int(s['availableVotes'],0):<6} locked={int(s['locked'],0):<6} "
                   f"unlocked={int(s['unlocked'],0):<6} forfeited={int(s['forfeited'],0)}")
 
@@ -230,15 +234,16 @@ def test_dispute_forfeit_poc(network):
     banner("BEFORE EXPLOIT — all four validators")
     before = snapshot(); show("accounts:", before)
     cb = committee()
-    print(f"\ncommittee members={len(cb['nodes'])} "
-          f"total_power={int(cb['totalVotingPower'],0)} "
+    print(f"\ncommittee members={len(cb['nodes'])} total_power={int(cb['totalVotingPower'],0)} "
           f"quorum={int(cb.get('quorumVotingPower','0x0'),0)}")
-    print(f"\npos_status (via client wrapper): {json.dumps(client.pos_status())}", flush=True)
+    print(f"\npos_status: {json.dumps(client.pos_status())}", flush=True)
     v0 = victims[0]
     assert avail(v0["addr"]) > 0
 
     tried = set()          # rounds already proposed by the submitter (permanent)
-    voted = set()          # (node, round) already force-voted (permanent)
+    vote_done = set()      # (node, hash) already force-voted
+    vote_round = {}        # (node, round) -> hash, so we never switch hash mid-round
+    fv_count = {n.index: 0 for n in nodes}
     ok = err = 0
     samples = []
 
@@ -252,20 +257,17 @@ def test_dispute_forfeit_poc(network):
                 for x in blocks:
                     if isinstance(x, dict) and "hash" in x and "round" in x:
                         by_round[int(x["round"], 16)] = x["hash"]
-            live = {}
             for n in nodes:
                 c = chosen(n)
                 if isinstance(c, dict) and "hash" in c and "round" in c:
-                    r = int(c["round"], 16)
-                    by_round.setdefault(r, c["hash"])
-                    live[c["hash"]] = r
+                    by_round.setdefault(int(c["round"], 16), c["hash"])
             if not by_round:
                 pytest.fail(f"cannot derive any parent block; raw={blocks}")
 
             h = max(by_round)
-            parent = by_round[h]                 # highest block; round gaps are legal
+            parent = by_round[h]
             if attempt and attempt % 25 == 0:
-                window = min(window + 12, 60)    # widen to keep new rounds coming
+                window = min(window + 12, 60)
             targets = [r for r in range(h, h + 1 + window) if r not in tried]
 
             if attempt == 0:
@@ -282,42 +284,50 @@ def test_dispute_forfeit_poc(network):
                     if len(samples) < 5:
                         samples.append(f"r={r}: {type(e).__name__}: {e}")
 
-            # help QC formation, but never vote twice at the same round
-            if live:
-                bh = max(live, key=lambda k: live[k])
-                br = live[bh]
+            # OWN-CHOSEN force-vote: identical to the node's honest vote, so it
+            # cannot create vote equivocation. Never a second hash at one round.
+            if not NO_FV:
                 for n in nodes:
-                    key = (n.index, br)
-                    if key in voted:
+                    c = chosen(n)
+                    if not (isinstance(c, dict) and "hash" in c and "round" in c):
+                        continue
+                    bh, br = c["hash"], int(c["round"], 16)
+                    rk = (n.index, br)
+                    if rk in vote_round and vote_round[rk] != bh:
+                        continue                 # would conflict with our own earlier vote
+                    if (n.index, bh) in vote_done:
                         continue
                     try:
                         n.test_posForceVoteProposal(bh)
-                        voted.add(key)
+                        vote_done.add((n.index, bh))
+                        vote_round[rk] = bh
+                        fv_count[n.index] += 1
                     except Exception:
                         pass
 
             client.generate_empty_blocks(2)
             if avail(v0["addr"]) == 0:
-                return True, attempt + 1, h, window
+                return True, attempt + 1
             if (attempt + 1) % 10 == 0:
                 print(f"    attempt {attempt+1}/{max_attempts} ok={ok} err={err} "
                       f"rounds_tried={len(tried)} tree_h={h} window={window}", flush=True)
             time.sleep(0.15)
-        return False, max_attempts, h, window
+        return False, max_attempts
 
     banner("ATTACK — forged dispute against node0 (public keys only)")
     print(f"  victim = node0 {v0['addr']}")
     print(f"  attack start UTC: {datetime.datetime.utcnow().isoformat()}", flush=True)
-    landed, att, h_end, w_end = sweep()
+    landed, att = sweep()
 
     print(f"\nforce_propose OK={ok} ERR={err}  attempts={att}")
     for s in samples:
         print(f"  ERR: {s}")
     print(f"  distinct rounds proposed by submitter = {len(tried)} "
           f"(max round tried = {max(tried) if tried else None})")
-    print(f"  force-vote (node,round) pairs = {len(voted)}")
-    print("  NOTE: the submitter signs at most ONE block per round, so it cannot")
-    print("        be made to equivocate by retries. The victim signs nothing.")
+    print(f"  own-chosen force-votes per node: {fv_count}")
+    print("  NOTE: the submitter signs at most ONE block per round, and every node")
+    print("        only ever re-votes for its OWN chosen block. Neither can create")
+    print("        equivocation. The victim signs nothing.")
     assert landed, "dispute never committed — read OK/ERR and rounds tried above"
     print(f"  dispute COMMITTED at attempt {att}", flush=True)
 
@@ -342,9 +352,9 @@ def test_dispute_forfeit_poc(network):
     print(f"submitter (node{submitter.index}) changed: {sub_changed}")
     if sub_changed:
         print("  DISCLOSURE: the submitter was slashed for REAL equivocation of its")
-        print("  own (honest proposal vs the forced one at the same round). That is")
-        print("  protocol-correct punishment and a debug-hook artifact. It is NOT")
-        print("  the fabricated evidence: the victim's payload addresses node0 only.")
+        print("  own (its honest proposal vs the forced one at the same round). That")
+        print("  is protocol-correct punishment and a debug-hook artifact, NOT the")
+        print("  fabricated evidence: the victim's payload addresses node0 only.")
     else:
         print("  submitter untouched — no equivocation artifact in this run.")
 
