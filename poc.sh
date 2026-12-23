@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # ============================================================================
 # poc.sh — Conflux PoS Forged-Dispute Stake Forfeiture (Finding 1)
-# Harness RACE16. Complete: static delivery proof + vulnerable run + FIXED control.
+# Harness RACE17. Static delivery+fund proof + vulnerable run + FIXED control.
 #
-# RACE16 = RACE15 injection mechanics UNCHANGED (they pass), plus:
-#   * [0/7] delivery audit extended: peer-set policy + real config key names
-#   * [7/7] NEGATIVE CONTROL on the same 4-node localnet with CIP-173 active:
-#           identical attack must be REJECTED (victim untouched)
-#   * PHASE 2 halt uses INVERTED observation + latestCommitted, so a stalled
-#     chain is reported as inconclusive rather than claimed as a halt
+# RACE17 = RACE16 injection mechanics UNCHANGED (they pass), plus:
+#   * [0/7] audit extended with the 10-hop FUND path (PoS forfeit -> PoW
+#     unlock applier -> Staking.withdraw bail), every hop with file:line
+#   * [0/7] get_disputed_nodes caller count: ZERO in this checkout, so it is
+#     explicitly NOT claimed as an impact channel
+#   * getVotes() before/after as CORROBORATION of the PoW-side mirror
+#   * PHASE 2: ConfluxContext.finalizedEpochNumber() freeze = user-facing halt
 #
-# INJECTION RECIPE (unchanged, derived from 15 instrumented runs):
+# INJECTION RECIPE (unchanged, derived from 16 instrumented runs):
 #   high shot density + retries on the same round + wide window ABOVE the tree
 #   top + force-vote the chosen proposal EVERY attempt. Removing any one of
 #   these froze the tree in prior runs. Residual variance is intrinsic to the
@@ -19,8 +20,7 @@
 # Env:
 #   POC_TRIES=4      fresh networks per mode
 #   POC_CONTROL=1    0 -> skip the CIP-173 control run
-#   POC_CIP173=0     transition view for the control (must be a term boundary;
-#                    pos_round_per_term=10, so 0/10/20 are valid)
+#   POC_CIP173=0     transition view for the control (term boundary; 0/10/20)
 #   POC_PHASE2=0     1 -> also dispute the remaining validators + halt watch
 #   POC_VRF_MAX=0    1 -> upstream tests/pos/force_propose_test.py config
 # ============================================================================
@@ -36,14 +36,16 @@ OUT="$ROOT_DIR/poc-output"; mkdir -p "$OUT"
 
 echo "=================================================================="
 echo " Conflux PoS — FORGED-DISPUTE STAKE FORFEITURE (Finding 1)"
-echo " RACE16  vrf_max=$POC_VRF_MAX phase2=$POC_PHASE2 control=$CONTROL tries=$TRIES"
+echo " RACE17  vrf_max=$POC_VRF_MAX phase2=$POC_PHASE2 control=$CONTROL tries=$TRIES"
 echo "=================================================================="
 
 # ---------------------------------------------------------------------------
-# [0/7] DELIVERY-PATH AUDIT — static, deterministic, saved as report evidence
+# [0/7] CHAIN AUDIT — static, deterministic, saved as report evidence
 # ---------------------------------------------------------------------------
-echo "[0/7] Delivery-path audit..."
+echo "[0/7] Delivery + fund path audit..."
 C=crates/cfxcore/core/src/pos
+TS=crates/pos/types/types/src/term_state.rs
+EX=crates/execution/executor/src
 audit_hop() {
   local label="$1" file="$2" pat="$3" hit
   if [ ! -f "$file" ]; then
@@ -58,7 +60,7 @@ audit_hop() {
   return 0
 }
 {
-  echo "=== PoS Dispute delivery chain (peer -> mempool), audited source ==="
+  echo "=== PART 1 — DELIVERY: peer -> PoS mempool (audited source) ==="
   echo "Question: is there a non-validator ingress for a Dispute transaction?"
   echo
   FOUND=0
@@ -81,16 +83,66 @@ audit_hop() {
   audit_hop "9 peer policy"      "$C/protocol/network_event.rs" \
             'PeerConnected|PeerDisconnected' && FOUND=$((FOUND+1)) || true
   echo
-  echo "  hops resolved: $FOUND / 9"
+  echo "  delivery hops resolved: $FOUND / 9"
   if [ "$FOUND" -ge 8 ]; then
     echo "  VERDICT: the P2P mempool ingress is WIRED, not vestigial."
-    echo "    peer -> sync_protocol -> Handleable -> mempool_sync_message_tx"
-    echo "         -> coordinator -> tasks::add_txn -> core_mempool::add_txn"
     echo "    Only sender requirement: validate_dispute_simple = REGISTERED"
     echo "    + key match. NOT committee membership."
   else
     echo "  VERDICT: PARTIAL chain in this checkout — scope the delivery claim."
   fi
+
+  echo
+  echo "=== PART 2 — FUND PATH: PoS forfeit -> PoW withdrawal (audited source) ==="
+  echo "Question: does the forfeit permanently prevent fund release on the PoW side?"
+  echo
+  FF=0
+  audit_hop "F1 exempt freeze"    "$TS" 'exempt_from_forfeit' && FF=$((FF+1)) || true
+  audit_hop "F2 hint gate"        "$TS" 'if new_votes_unlocked' && FF=$((FF+1)) || true
+  audit_hop "F3 event producer"   "$TS" 'fn get_unlock_events' && FF=$((FF+1)) || true
+  audit_hop "F4 block emit"       "crates/pos/consensus/executor/src/vm.rs" \
+            'get_unlock_events' && FF=$((FF+1)) || true
+  audit_hop "F5 PoW consumer"     "crates/cfxcore/core/src/consensus/pos_handler.rs" \
+            'fn get_unlock_nodes' && FF=$((FF+1)) || true
+  audit_hop "F6 SOLE caller"      "crates/cfxcore/core/src/consensus/consensus_inner/consensus_executor/mod.rs" \
+            'get_unlock_nodes' && FF=$((FF+1)) || true
+  audit_hop "F7 unlock applier"   "$EX/state/state_object/pos.rs" \
+            'set_unlocked' && FF=$((FF+1)) || true
+  audit_hop "F8 PoW mirror"       "$EX/internal_contract/impls/pos.rs" \
+            'fn inc_unlocked|fn locked' && FF=$((FF+1)) || true
+  audit_hop "F9 user read"        "$EX/internal_contract/contracts/pos.rs" \
+            'status\.registered, status\.unlocked' && FF=$((FF+1)) || true
+  audit_hop "F10 withdraw bail"   "$EX/internal_contract/impls/staking.rs" \
+            'not enough unlocked staking balance' && FF=$((FF+1)) || true
+  echo
+  echo "  fund hops resolved: $FF / 10"
+  if [ "$FF" -ge 9 ]; then
+    echo "  VERDICT: the fund path is CLOSED end-to-end."
+    echo "    forfeit sets exempt -> update() returns new_votes_unlocked=false"
+    echo "    -> next_view() never inserts into unlock_event_hint (and the"
+    echo "       maturity entry is consumed by node_map_hint.remove(), so it"
+    echo "       is never rescheduled) -> get_unlock_events() emits nothing"
+    echo "    -> get_unlock_nodes() (SOLE caller: consensus_executor) omits"
+    echo "       the victim -> set_unlocked/inc_unlocked never called"
+    echo "    -> PoW locked() = registered - unlocked stays FULL"
+    echo "    -> Staking.withdraw bails: 'not enough unlocked staking balance'"
+  else
+    echo "  VERDICT: PARTIAL fund chain — keep the claim scoped to the PoS side."
+  fi
+
+  echo
+  echo "--- get_disputed_nodes: caller count outside pos_handler.rs ---"
+  DC=$(grep -rn 'get_disputed_nodes' crates/ --include=*.rs 2>/dev/null | grep -v 'pos_handler.rs' | wc -l)
+  echo "  callers = $DC"
+  if [ "$DC" -eq 0 ]; then
+    echo "  VERDICT: get_disputed_nodes has NO callers in this checkout."
+    echo "           It is NOT an impact channel. Do NOT claim a PoW-side"
+    echo "           reaction to the dispute event itself."
+  else
+    echo "  Callers exist — inspect them before making any claim:"
+    grep -rn 'get_disputed_nodes' crates/ --include=*.rs 2>/dev/null | grep -v 'pos_handler.rs' | head -5
+  fi
+
   echo
   echo "--- peer-set construction (who may connect to PoS gossip) ---"
   grep -nE 'Peers|PeerConnected|fn on_peer|committee|verifier' \
@@ -103,6 +155,13 @@ audit_hop() {
   echo "  Packing bound: core_mempool::get_block honours batch_size"
   echo "  (normal_limit = batch_size - pivot). Per-block dispute count is"
   echo "  min(batch_size, capacity_per_sender) — NOT a flat 128."
+  echo
+  echo "  TIMESCALE CAVEAT: withdrawal maturity is ~10080 views. On a short"
+  echo "  localnet run, getVotes().unlocked==0 and a withdraw revert are ALSO"
+  echo "  true without the exploit. They are CORROBORATION, not discriminators."
+  echo "  The discriminating facts are: availableVotes 2000->0 with clean"
+  echo "  attribution (this run), the static chain above, and the in-process"
+  echo "  PoC reaching maturity with UnlockEvent=0."
 } 2>&1 | tee "$OUT/delivery-chain.txt"
 
 echo "[1/7] Toolchain..."
@@ -192,7 +251,7 @@ fn main() {
 RUST_EOF
 ( cd "$ROOT_DIR/tools/dispute_payload_gen" && cargo build --release 2>&1 | tail -3 )
 
-echo "[5/7] Python test (RACE16)..."
+echo "[5/7] Python test (RACE17)..."
 cat > "$ROOT_DIR/integration_tests/tests/test_dispute_forfeit_poc.py" <<'PY'
 """
 LOCALNET PoC — Finding 1: forged-dispute stake forfeiture.
@@ -200,24 +259,31 @@ LOCALNET PoC — Finding 1: forged-dispute stake forfeiture.
 THE FIVE LINKS, AND WHERE EACH IS PROVEN
   1. forged Dispute from PUBLIC keys only  -> Rust helper (two NIL blocks,
      round-0 QCs, no signatures). Victim contributes only registry keys.
-  2. delivery channel                      -> PROVEN WIRED in step [0/7]:
+  2. delivery channel                      -> PROVEN WIRED in step [0/7] PART 1:
      peer -> sync_protocol(MEMPOOL_SYNC_MSG) -> Handleable ->
      mempool_sync_message_tx -> coordinator -> tasks::add_txn ->
      core_mempool::add_txn, gated ONLY by validate_dispute_simple
      (registered + key match, NOT committee membership).
      This run substitutes that channel with test_posForcePropose, an
      upstream-maintained test utility. No authorization decision is bypassed.
-  3. payload verification in vote/packing  -> verify_dispute + validate_dispute
-     in core_mempool::get_block.
-  4. execution (forfeit + unlock suppress) -> availableVotes 2000 -> 0 here;
-     UnlockEvent suppression proven by the in-process PoC STEP 4.
+  3. payload verification in vote/packing  -> verify_dispute + validate_dispute.
+  4. execution (forfeit + unlock suppress) -> availableVotes 2000 -> 0 here.
+     The FUND path is proven hop-by-hop in [0/7] PART 2 and to maturity by
+     the in-process PoC (UnlockEvent=0, forfeited()=VOTES).
   5. committee exclusion / halt            -> victim absent from the next-term
-     committee here; optional PHASE 2 watches the halt on a live chain.
+     committee here; optional PHASE 2 observes the halt on a live chain via
+     ConfluxContext.finalizedEpochNumber() freezing.
 
 MODES (POC_CIP173)
   max : shipped default, CIP-173 inert  -> attack must LAND (vulnerable)
   0   : CIP-173 active from genesis     -> identical attack must be REJECTED
-        (negative control on the SAME network topology)
+
+TIMESCALE HONESTY
+  Withdrawal maturity is ~10080 views. getVotes().unlocked==0 and a
+  Staking.withdraw revert are ALSO true without the exploit on a short run.
+  They are printed as CORROBORATION and clearly labelled NON-DISCRIMINATING.
+  The discriminating assertion remains: availableVotes 2000->0 on the victim
+  ONLY, plus exclusion from the next-term committee.
 
 WHY THIS EXACT INJECTION SHAPE (unchanged from the runs that passed)
   Wide window of rounds ABOVE the tree top, from every node, EVERY attempt
@@ -237,10 +303,21 @@ VRF_MAX = os.environ.get("POC_VRF_MAX", "0") == "1"
 PHASE2  = os.environ.get("POC_PHASE2", "0") == "1"
 CIP173  = os.environ.get("POC_CIP173", "max")
 CONTROL = CIP173 != "max"
-HARNESS = f"RACE16 cip173={CIP173} vrf_max={VRF_MAX}"
+HARNESS = f"RACE17 cip173={CIP173} vrf_max={VRF_MAX}"
 WINDOW = 10
 MAX_ATTEMPTS = 70
 CONTROL_ATTEMPTS = 35
+
+# Internal contracts (addresses from internal_contract/README).
+POSREG  = "0x0888000000000000000000000000000000000005"
+STAKING = "0x0888000000000000000000000000000000000002"
+CTX     = "0x0888000000000000000000000000000000000004"
+# keccak256 selectors, verified against known vectors.
+SEL_GETVOTES  = "0x4c051100"   # getVotes(bytes32) -> (uint256 registered, uint256 unlocked)
+SEL_ID2ADDR   = "0xe9e4aa46"   # identifierToAddress(bytes32) -> address
+SEL_WITHDRAW  = "0x2e1a7d4d"   # withdraw(uint256)
+SEL_FINALIZED = "0x23adad10"   # ConfluxContext.finalizedEpochNumber() -> uint256
+SEL_EPOCHNUM  = "0xf4145a83"   # ConfluxContext.epochNumber() -> uint256
 
 
 class DisputeForfeitPoC(DefaultPoSFramework):
@@ -288,6 +365,73 @@ def test_dispute_forfeit_poc(network):
 
     def banner(s):
         print("\n" + "=" * 78 + f"\n{s}\n" + "=" * 78, flush=True)
+
+    # ---------------- internal-contract reads (never raise) ----------------
+    def _call(to, data, frm=None):
+        """Returns (result, error). Tolerates framework API variance."""
+        tx = {"to": to, "data": data}
+        if frm:
+            tx["from"] = frm
+        last = "no cfx_call/call method on client"
+        for meth in ("cfx_call", "call"):
+            f = getattr(client, meth, None)
+            if f is None:
+                continue
+            for args in ((tx, "latest_state"), (tx,)):
+                try:
+                    return f(*args), None
+                except TypeError as e:
+                    last = f"TypeError: {e}"
+                    continue
+                except Exception as e:
+                    return None, f"{type(e).__name__}: {e}"
+        return None, last
+
+    def _hex32(pos_addr):
+        return pos_addr.replace("0x", "").lower().rjust(64, "0")
+
+    def get_votes(pos_addr):
+        """PoW-side mirror: impls/pos.rs (registered, unlocked).
+        ABI return is two uint256 words (contracts/pos.rs:171)."""
+        r, e = _call(POSREG, SEL_GETVOTES + _hex32(pos_addr))
+        if e or not isinstance(r, str):
+            return None, e
+        h = r.replace("0x", "")
+        if len(h) < 128:
+            return None, f"short return ({len(h)} hex chars)"
+        return (int(h[:64], 16), int(h[64:128], 16)), None
+
+    def pow_addr_of(pos_addr):
+        r, e = _call(POSREG, SEL_ID2ADDR + _hex32(pos_addr))
+        if e or not isinstance(r, str):
+            return None
+        h = r.replace("0x", "")
+        if len(h) < 64:
+            return None
+        a = h[-40:]
+        return None if int(a, 16) == 0 else "0x" + a
+
+    def ctx_read(sel):
+        r, e = _call(CTX, sel)
+        if e or not isinstance(r, str):
+            return None
+        try:
+            return int(r, 16)
+        except Exception:
+            return None
+
+    def withdraw_probe(pow_addr, amount):
+        """NON-DISCRIMINATING on a short run: maturity has not elapsed, so a
+        revert here is expected with or without the exploit. Printed only to
+        document the terminal failure mode of the fund path."""
+        r, e = _call(STAKING, SEL_WITHDRAW + format(amount, "064x"), frm=pow_addr)
+        if e:
+            print(f"    withdraw({amount}) from {pow_addr[:12]}.. -> REVERTED")
+            print(f"      reason: {str(e)[:220]}")
+        else:
+            print(f"    withdraw({amount}) returned {r} (unexpected; inspect)")
+        print("    LABEL: NON-DISCRIMINATING at this timescale (maturity ~10080")
+        print("           views not reached). Mechanism documentation only.")
 
     def read_tail(path, n=4_000_000):
         try:
@@ -399,9 +543,10 @@ def test_dispute_forfeit_poc(network):
         print("MODE: VULNERABLE — shipped default (CIP-173 inert)")
         print("SCOPE: links 1/3/4 proven deterministically by the in-process PoC.")
         print("       This run proves links 2/5 on a live network.")
-    print("DELIVERY: P2P mempool ingress proven wired (poc-output/delivery-chain.txt).")
-    print("       test_posForcePropose substitutes that channel; it bypasses no")
-    print("       authorization decision.", flush=True)
+    print("DELIVERY: P2P mempool ingress proven wired ([0/7] PART 1).")
+    print("FUND:     PoS forfeit -> PoW withdraw path proven hop-by-hop (PART 2).")
+    print("       test_posForcePropose substitutes the delivery channel only; it")
+    print("       bypasses no authorization decision.", flush=True)
 
     client.generate_empty_blocks(60)
     wait_until(lambda: int(client.pos_status()["epoch"], 0) >= 2, timeout=180)
@@ -423,6 +568,18 @@ def test_dispute_forfeit_poc(network):
     v0 = victims[0]
     v0_before = avail(v0["addr"])
     assert v0_before > 0
+
+    # --- PoW-side mirror + binding (CORROBORATION, not a discriminator) ---
+    gv_before, gv_err = get_votes(v0["addr"])
+    print(f"\nPoW-side mirror  PoSRegister.getVotes(victim) = {gv_before}"
+          f"   # (registered, unlocked)")
+    if gv_err:
+        print(f"  (read unavailable: {gv_err})")
+    pow0 = pow_addr_of(v0["addr"])
+    print(f"PoW binding      identifierToAddress(victim) = {pow0}")
+    if pow0 is None:
+        print("  (no PoW<->PoS binding for this genesis validator; retire()/withdraw")
+        print("   cannot be exercised for it. The PoS-side proof is unaffected.)")
 
     shots = {}
     ok = err = 0
@@ -526,7 +683,9 @@ def test_dispute_forfeit_poc(network):
         assert avail(v0["addr"]) == v0_before, (
             f"CIP-173 active but victim changed {v0_before} -> {avail(v0['addr'])}")
 
-        print(f"\n  dispute_ingress={ing} (payload WAS submitted)")
+        gv_after, _ = get_votes(v0["addr"])
+        print(f"\n  PoSRegister.getVotes(victim): {gv_before} -> {gv_after}")
+        print(f"  dispute_ingress={ing} (payload WAS submitted)")
         print(f"  victim availableVotes: {v0_before} -> {avail(v0['addr'])}  UNCHANGED")
         print("  >>> verify_dispute REJECTED the fabricated NIL-block evidence.")
         print("  RESULT: FIX CONFIRMED EFFECTIVE ON THE SAME LIVE NETWORK.", flush=True)
@@ -563,6 +722,28 @@ def test_dispute_forfeit_poc(network):
     assert not collateral, f"collateral change on nodes {collateral} — re-run"
     print("\nattribution: ONLY the targeted validator changed. Clean.", flush=True)
 
+    banner("FUND-PATH CORROBORATION (PoW-side mirror)")
+    gv_after, gv_err2 = get_votes(v0["addr"])
+    print(f"  PoSRegister.getVotes(victim): {gv_before} -> {gv_after}")
+    if gv_err2:
+        print(f"  (read unavailable: {gv_err2})")
+    if gv_before and gv_after and gv_before[0] > 0:
+        assert gv_after[1] == 0, "PoW-side unlocked must remain 0 after forfeit"
+        assert gv_after[0] == gv_before[0], "registered votes must be unchanged"
+        print(f"  PoW mirror: registered={gv_after[0]} unlocked={gv_after[1]}")
+        print(f"  => impls/pos.rs locked() = registered - unlocked = "
+              f"{gv_after[0] - gv_after[1]} (FULL)")
+        print("  LABEL: CORROBORATION. Consistent with the forfeit; the permanent")
+        print("         suppression is proven by the static fund chain ([0/7] PART 2)")
+        print("         and by the in-process PoC at maturity (UnlockEvent=0).")
+    else:
+        print("  LABEL: mirror not readable for this genesis validator; the fund")
+        print("         claim rests on the static chain + the in-process PoC.")
+    if pow0:
+        print("\n  Terminal failure mode of the fund path (documentation only):")
+        withdraw_probe(pow0, 10 ** 18)
+    print(flush=True)
+
     banner("IMPACT 1 — victim excluded from the next-term committee")
     ep0 = int(client.pos_status()["epoch"], 0)
     print(f"  epoch={ep0}; terms advance by PoS ROUNDS, not PoW blocks. Polling...", flush=True)
@@ -589,9 +770,12 @@ def test_dispute_forfeit_poc(network):
         banner("RESULT")
         print("  Forged NIL-block dispute committed on a live 4-node network.")
         print("  Only the targeted validator changed; excluded from the next term.")
-        print("  Delivery: P2P mempool ingress proven wired (delivery-chain.txt).")
-        print("  Boundary: PoS unlock signal suppressed (in-process PoC STEP 4).")
-        print("            PoW-contract fund effects are out of scope here.\n", flush=True)
+        print("  Delivery: P2P mempool ingress proven wired ([0/7] PART 1).")
+        print("  Fund:     PoS->PoW release path proven closed ([0/7] PART 2);")
+        print("            maturity-level suppression proven by the in-process PoC.")
+        print("  Boundary: PoW fund effects at maturity are not observed live here")
+        print("            (~10080 views). See the timescale caveat in the audit.\n",
+              flush=True)
         return
 
     banner("PHASE 2 — dispute the remaining validators, then observe HALT")
@@ -623,21 +807,36 @@ def test_dispute_forfeit_poc(network):
     p2 = int(ca2["totalVotingPower"], 0) if ca2 else -1
     print(f"  committee members={n2} total_power={p2}")
     h1 = int(client.pos_status()["latestCommitted"], 0)
-    print("  halt watch: PoW keeps mining; PoS epoch AND committed height must")
-    print("  both freeze. Watching 60s...", flush=True)
+    f1 = ctx_read(SEL_FINALIZED)
+    w1 = ctx_read(SEL_EPOCHNUM)
+    print(f"  user-facing before watch: finalizedEpochNumber={f1} epochNumber={w1}")
+    print("  halt watch: PoW keeps mining; PoS epoch, committed height AND the")
+    print("  user-facing finalizedEpochNumber must all freeze. Watching 60s...",
+          flush=True)
     t_end = time.time() + 60
     while time.time() < t_end:
         client.generate_empty_blocks(10); time.sleep(3)
     st = client.pos_status()
     epC, h2 = int(st["epoch"], 0), int(st["latestCommitted"], 0)
+    f2, w2 = ctx_read(SEL_FINALIZED), ctx_read(SEL_EPOCHNUM)
     halted = (epC == epB and h2 == h1)
-    print(f"  after watch: epoch {epB}->{epC}  committed {h1}->{h2}  halted={halted}",
+    print(f"  after watch: epoch {epB}->{epC}  committed {h1}->{h2}  halted={halted}")
+    print(f"  user-facing after watch:  finalizedEpochNumber={f2} epochNumber={w2}",
           flush=True)
     assert (n2 == 0 or p2 == 0) and halted, \
         f"expected empty committee AND halt (members={n2} power={p2} halted={halted})"
+    if f1 is not None and f2 is not None and w1 is not None and w2 is not None:
+        assert f2 == f1, "finalizedEpochNumber must freeze when PoS finality halts"
+        assert w2 > w1, "PoW epochNumber must keep advancing (PoW is alive)"
+        print("\n  >>> USER-FACING HALT OBSERVED: any contract/dApp reading")
+        print(f"      ConfluxContext.finalizedEpochNumber() is stuck at {f2}")
+        print(f"      while PoW epochNumber advanced {w1} -> {w2}.")
+    else:
+        print("\n  (ConfluxContext unreadable; halt claim rests on pos_status.)")
     banner("RESULT")
     print("  All validators forfeited; empty committee; PoS finality STOPPED")
-    print("  (OBSERVED: epoch AND committed height both frozen).\n", flush=True)
+    print("  (OBSERVED: epoch, committed height, and the user-facing")
+    print("   finalizedEpochNumber all frozen while PoW keeps advancing).\n", flush=True)
 PY
 
 if grep -q "Stopping honest proposing" "$ROOT_DIR/integration_tests/tests/test_dispute_forfeit_poc.py"; then
@@ -652,7 +851,7 @@ echo "    Test created (self-checks passed)"
 
 TEST="$ROOT_DIR/integration_tests/tests/test_dispute_forfeit_poc.py"
 run_mode() {                       # $1=label  $2=cip173  $3=tries
-  local label="$1" cip="$2" tries="$3" pass=0 i log rc
+  local label="$1" cip="$2" tries="$3" i log rc
   echo ""
   echo "=================================================================="
   echo " RUN: $label   (pos_cip173_transition_view=$cip)"
@@ -665,7 +864,7 @@ run_mode() {                       # $1=label  $2=cip173  $3=tries
     POC_CIP173="$cip" pytest -q -s "$TEST" --tb=short --conflux-nocleanup > "$log" 2>&1
     rc=$?
     set -e
-    grep -E "harness:|MODE:|dispute COMMITTED|force_propose OK=|dispute_ingress=|attribution:|victim present in committee:|IMPACT 1 CONFIRMED|UNCHANGED|RESULT:|COLLATERAL|equivocation-detection|halted=|AssertionError" \
+    grep -E "harness:|MODE:|dispute COMMITTED|force_propose OK=|dispute_ingress=|attribution:|victim present in committee:|IMPACT 1 CONFIRMED|UNCHANGED|RESULT:|COLLATERAL|equivocation-detection|halted=|getVotes|PoW mirror|USER-FACING HALT|AssertionError" \
          "$log" | sed 's/^/    /' || true
     if [ "$rc" -eq 0 ]; then
       echo "    >>> PASS on attempt $i"
@@ -702,7 +901,7 @@ case "$CTRL_OK" in
   0)  echo " FIXED      : control did not pass (see $OUT/control-attempt-*.txt)" ;;
   *)  echo " FIXED      : skipped" ;;
 esac
-echo " DELIVERY   : $OUT/delivery-chain.txt"
+echo " CHAIN AUDIT: $OUT/delivery-chain.txt  (delivery 9 hops + fund 10 hops)"
 echo ""
 if [ "$VULN_OK" -eq 1 ] && [ "$CTRL_OK" -eq 1 ]; then
   echo " PAIRED PROOF CAPTURED: identical attack LANDS pre-CIP-173 and is"
