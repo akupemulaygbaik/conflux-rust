@@ -46,6 +46,25 @@
 #      that decrypts it with load_pri_key(path, []).
 #   c. Helper E0382 fixed (bls/vrf were moved into both payloads; latent in
 #      v1 because type-checking aborted before borrow-check could run).
+#
+# v4 — after the 2026-12-24 14:18 run (key solved, commit path rebuilt from
+#      upstream consensus internals):
+#   a. regen exit 2 fixed: clap `random` requires --initial-seed (keys do NOT
+#      depend on it — StdRng::from_seed([0u8;32]) — but the arg is mandatory).
+#   b. Commit path rebuilt. Ground truth (round_manager/proposer_election):
+#      a proposal is accepted only at the RECEIVER's current round
+#      (is_valid_proposal: block.round == current round); votes are cast at
+#      process_proposal_timeout for the MINIMUM-VRF candidate, and
+#      receive_proposal_candidate deterministically converges all nodes on
+#      that minimum. v3's rounds (h+1..h+WINDOW, log-derived) were stale on
+#      arrival -> zero candidates -> in_block=0.
+#   c. v4 injects the dispute proposal from EVERY node at exactly the current
+#      round (read from test_posGetChosenProposal). 4 of ~5 VRF tickets per
+#      round are ours; on a win the QC forms, the proposal commits, the
+#      executor runs verify_dispute(payload, current_view) -> event ->
+#      forfeit_node.
+#   d. Per-node pos.log diagnostics for every rejection marker, so any
+#      remaining failure is diagnosable from one run.
 # ============================================================================
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -779,7 +798,9 @@ def find_private_key(tmp, infos):
         n = str(max(len(infos), 1))
         try:
             subprocess.run(
-                [pgt, "random", "--num-validator", n, "--num-genesis-validator", n],
+                [pgt, "random", "--initial-seed", "0x" + "0" * 64,
+                 "--num-validator", n, "--num-genesis-validator", n,
+                 "--chain-id", "1"],
                 cwd=scratch, check=True, capture_output=True, timeout=120)
             regen = json.load(open(os.path.join(scratch, "initial_nodes.json")))
             regen_nodes = regen["initial_nodes"] if isinstance(regen, dict) else regen
@@ -854,11 +875,33 @@ def test_leadc(network):
         except Exception:
             return ""
 
-    def counts():
+    _DIAG = [
+        "no QC for parent", "should not propose in this round",
+        "Stale proposal", "not a valid proposer for this round",
+        "doesn't match local", "exceed the round duration",
+        "dispute tx error", "Equivocate Vote", "forfeit_node",
+        "force sign block not received", "Failed to execute_and_insert",
+    ]
+
+    def logstats():
         ls = tail().splitlines()
-        ing = sum(1 for l in ls if "Dispute" in l and "process_test_command" in l)
-        blk = sum(1 for l in ls if "Dispute" in l and "process_test_command" not in l)
-        return ing, blk
+        st = {"cmd_dispute": sum(1 for l in ls if "Dispute" in l
+                                 and "process_test_command" in l),
+              "other_dispute": sum(1 for l in ls if "Dispute" in l
+                                   and "process_test_command" not in l)}
+        for pat in _DIAG:
+            st[pat] = 0
+        for i in range(len(nodes)):
+            p = os.path.join(tmp, f"node{i}", "pos.log")
+            try:
+                with open(p, "rb") as f:
+                    f.seek(0, 2); sz = f.tell(); f.seek(max(0, sz - 4_000_000))
+                    txt = f.read().decode("utf-8", "ignore")
+            except Exception:
+                continue
+            for pat in _DIAG:
+                st[pat] += sum(1 for l in txt.splitlines() if pat in l)
+        return st
 
     def tree():
         d = {}
@@ -916,52 +959,67 @@ def test_leadc(network):
 
     banner("ATTACK — composed cross-chain evidence, CIP-173 ACTIVE")
     ok = err = 0; samples = []; cur_epoch = epoch
-    landed = False; att = 0
+    landed = False; att = 0; done_rounds = set()
     for attempt in range(MAX_ATTEMPTS):
         att = attempt + 1
         if avail(victim) == 0:
             landed = True; break
         by = tree()
-        t0 = time.time()
-        while not by and time.time() - t0 < 30:
-            time.sleep(1); client.generate_empty_blocks(2); by = tree()
-        assert by, "no parent blocks"
-        ch = chosen(node0)
-        if isinstance(ch, dict) and "hash" in ch:
-            by.setdefault(int(ch["round"], 16), ch["hash"])
+        if not by:
+            client.generate_empty_blocks(2); time.sleep(0.5); continue
+        h = max(by); parent = by[h]
+        # The receivers' CURRENT round. Candidates live exactly one round
+        # (next_round clears them), so any candidate returned now belongs to
+        # the round in progress — the only round a new proposal can join
+        # (is_valid_proposal demands block.round == the receiver's round).
+        chs = [chosen(n) for n in nodes]
+        rr = [int(c["round"], 16) for c in chs
+              if isinstance(c, dict) and "round" in c]
+        r_cur = max(rr) if rr else h + 1
+        if r_cur <= h:
+            r_cur = h + 1
+        if r_cur in done_rounds:
+            client.generate_empty_blocks(2); time.sleep(0.3); continue
         e_now = int(client.pos_status()["epoch"], 0)
         if e_now != cur_epoch:
             cur_epoch = e_now
             g = gen(infos[0]["bls_key"], infos[0]["vrf_key"], cur_epoch, 2, keyarg)
             payload = g["payload"]
             print(f"    epoch now {cur_epoch} -> payload regenerated", flush=True)
-        h = max(by); parent = by[h]
-        lr = live_round()
-        targets = sorted({h} | set(range(h + 1, h + 1 + WINDOW))
-                         | ({lr - 1, lr, lr + 1} if lr else set()))
-        for r in [x for x in targets if x > 0]:
-            for n in nodes:
-                try:
-                    n.test_posForcePropose(hex(r), parent, [payload]); ok += 1
-                except Exception as e:
-                    err += 1
-                    if len(samples) < 3: samples.append(f"node{n.index} r={r}: {e}")
-        c = chosen(node0)
-        if isinstance(c, dict) and "hash" in c:
-            for n in nodes:
-                try: n.test_posForceVoteProposal(c["hash"])
-                except Exception: pass
+        # Inject the dispute-bearing proposal from EVERY node at exactly the
+        # current round. Votes are cast only at process_proposal_timeout, for
+        # the minimum-VRF candidate — so our four proposals join the lottery
+        # on equal terms (4 of ~5 tickets per round) and the network
+        # deterministically converges on the minimum.
+        for n in nodes:
+            try:
+                n.test_posForcePropose(hex(r_cur), parent, [payload]); ok += 1
+            except Exception as e:
+                err += 1
+                if len(samples) < 3: samples.append(f"node{n.index} r={r_cur}: {e}")
+        done_rounds.add(r_cur)
         client.generate_empty_blocks(2)
-        if (attempt + 1) % 10 == 0:
-            i2, b2 = counts()
-            print(f"    attempt {attempt+1} ok={ok} err={err} in_block={b2} "
+        if (attempt + 1) % 5 == 0:
+            st = logstats()
+            print(f"    attempt {attempt+1} ok={ok} err={err} r={r_cur} "
+                  f"dispute_committed={st['other_dispute']} "
                   f"available={avail(victim)}", flush=True)
-        time.sleep(0.1)
+        time.sleep(0.2)
 
-    ing, blk = counts()
+    st = logstats()
     print(f"\nforce_propose OK={ok} ERR={err} attempts={att}")
     for s in samples: print(f"  ERR: {s}")
-    print(f"  dispute_ingress={ing} dispute_in_block={blk}")
+    print(f"  dispute via test-cmd={st['cmd_dispute']}  "
+          f"dispute outside test-cmd={st['other_dispute']}")
+    print("  node-log diagnostics (nonzero only):")
+    any_diag = False
+    for pat, c in sorted(st.items()):
+        if pat in ("cmd_dispute", "other_dispute") or not c:
+            continue
+        any_diag = True
+        print(f"    {pat!r}: {c}")
+    if not any_diag:
+        print("    (no rejection/stall markers found)")
     if not landed:
         for i in range(len(nodes)):
             src = os.path.join(tmp, f"node{i}", "pos.log")
@@ -993,8 +1051,12 @@ def test_leadc(network):
     banner("NEGATIVE CONTROL — single-chain pair (identical block ids)")
     try:
         by = tree(); h = max(by)
+        chs = [chosen(n) for n in nodes]
+        rr = [int(c["round"], 16) for c in chs
+              if isinstance(c, dict) and "round" in c]
+        r2 = max(rr) if rr else h + 1
         for n in nodes:
-            try: n.test_posForcePropose(hex(h + 1), by[h], [ctrl_payload])
+            try: n.test_posForcePropose(hex(r2), by[h], [ctrl_payload])
             except Exception: pass
         client.generate_empty_blocks(20); time.sleep(3)
         print(f"  victim availableVotes stays {avail(victim)} (already 0; the control")
@@ -1015,7 +1077,7 @@ POC_CIP173=0 pytest -q -s "$ROOT_DIR/integration_tests/tests/test_leadc_poc.py" 
   --tb=short --conflux-nocleanup > "$OUT/phase2.txt" 2>&1
 P2=$?
 set -e
-grep -E "LEAD C|SKIPPED|victim|force_propose OK=|dispute_ingress=|committee|RESULT|AssertionError|error" \
+grep -E "LEAD C|SKIPPED|victim|force_propose OK=|dispute via|dispute outside|committee|RESULT|AssertionError|error|forfeit_node" \
   "$OUT/phase2.txt" | sed 's/^/    /' || true
 
 echo ""
